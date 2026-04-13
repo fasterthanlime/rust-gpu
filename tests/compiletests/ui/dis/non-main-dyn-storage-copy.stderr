@@ -1,0 +1,53 @@
+%1 = OpFunction  %2  None %3
+%4 = OpLabel
+%6 = OpInBoundsAccessChain  %7  %8 %9
+%10 = OpArrayLength  %11  %8 0
+%12 = OpInBoundsAccessChain  %7  %13 %9
+%14 = OpArrayLength  %11  %13 0
+%15 = OpLoad  %16  %17
+%18 = OpCompositeExtract  %11  %15 0
+%19 = OpULessThan  %20  %18 %10
+OpNoLine
+OpSelectionMerge %21 None
+OpBranchConditional %19 %22 %23
+%22 = OpLabel
+%24 = OpULessThan  %20  %18 %14
+OpNoLine
+OpSelectionMerge %25 None
+OpBranchConditional %24 %26 %27
+%26 = OpLabel
+%28 = OpULessThan  %20  %18 %10
+OpNoLine
+OpSelectionMerge %29 None
+OpBranchConditional %28 %30 %31
+%30 = OpLabel
+OpBranch %29
+%31 = OpLabel
+OpReturn
+%29 = OpLabel
+%32 = OpIAdd  %11  %9 %18
+%33 = OpInBoundsAccessChain  %34  %6 %32
+%35 = OpLoad  %11  %33
+%36 = OpULessThan  %20  %18 %14
+OpNoLine
+OpSelectionMerge %37 None
+OpBranchConditional %36 %38 %39
+%38 = OpLabel
+OpBranch %37
+%39 = OpLabel
+OpReturn
+%37 = OpLabel
+%40 = OpIAdd  %11  %9 %18
+%41 = OpInBoundsAccessChain  %34  %12 %40
+OpStore %41 %35
+OpNoLine
+OpBranch %25
+%27 = OpLabel
+OpBranch %25
+%25 = OpLabel
+OpBranch %21
+%23 = OpLabel
+OpBranch %21
+%21 = OpLabel
+OpReturn
+OpFunctionEnd

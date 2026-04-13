@@ -154,14 +154,21 @@ use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxtHandle;
+use rustc_hir::attrs::InlineAttr;
+use rustc_hir::def::DefKind;
+use rustc_hir::find_attr;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProduct, WorkProductId};
+use rustc_middle::mir::visit::Visitor;
+use rustc_middle::mir::{
+    Body, Location, Statement, StatementKind, Terminator, TerminatorKind, UnwindAction,
+};
 use rustc_middle::mir::pretty::write_mir_pretty;
 use rustc_middle::mono::{MonoItem, MonoItemData};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{InstanceKind, TyCtxt};
 use rustc_session::Session;
-use rustc_session::config::{self, OutputFilenames, OutputType};
+use rustc_session::config::{self, InliningThreshold, OptLevel, OutputFilenames, OutputType};
 use rustc_span::symbol::Symbol;
 use std::any::Any;
 use std::fs;
@@ -182,6 +189,155 @@ fn dump_mir(tcx: TyCtxt<'_>, mono_items: &[(MonoItem<'_>, MonoItemData)], path: 
             if write_mir_pretty(tcx, Some(instance.def_id()), &mut mir).is_ok() {
                 writeln!(file, "{}", String::from_utf8(mir.into_inner()).unwrap()).unwrap();
             }
+        }
+    }
+}
+
+fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: rustc_hir::def_id::LocalDefId) -> bool {
+    if crate::attr::has_spirv_entry(tcx, def_id) {
+        return false;
+    }
+
+    let codegen_fn_attrs = tcx.codegen_fn_attrs(def_id);
+    if codegen_fn_attrs.contains_extern_indicator() {
+        return false;
+    }
+
+    match tcx.def_kind(def_id) {
+        DefKind::Ctor(..) | DefKind::Closure | DefKind::SyntheticCoroutineBody => return true,
+        DefKind::Fn | DefKind::AssocFn => {}
+        _ => return false,
+    }
+
+    if tcx.sess.opts.unstable_opts.cross_crate_inline_threshold == InliningThreshold::Always {
+        return true;
+    }
+
+    if find_attr!(tcx, def_id, RustcIntrinsic) {
+        return true;
+    }
+
+    match codegen_fn_attrs.inline {
+        InlineAttr::Never => return false,
+        InlineAttr::Hint | InlineAttr::Always | InlineAttr::Force { .. } => return true,
+        _ => {}
+    }
+
+    if tcx.sess.opts.unstable_opts.hint_mostly_unused {
+        return true;
+    }
+
+    let sig = tcx.fn_sig(def_id).instantiate_identity();
+    for ty in sig.inputs().skip_binder().iter().chain(std::iter::once(&sig.output().skip_binder()))
+    {
+        if ty == &tcx.types.f16 || ty == &tcx.types.f128 {
+            return true;
+        }
+    }
+
+    if tcx.sess.opts.incremental.is_some() {
+        return false;
+    }
+
+    let inliner_will_run = matches!(tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive)
+        || matches!(
+            codegen_fn_attrs.inline,
+            InlineAttr::Hint | InlineAttr::Always | InlineAttr::Force { .. }
+        );
+    if matches!(tcx.sess.opts.optimize, OptLevel::No) && !inliner_will_run {
+        return false;
+    }
+
+    if !tcx.is_mir_available(def_id) {
+        return false;
+    }
+
+    let threshold = match tcx.sess.opts.unstable_opts.cross_crate_inline_threshold {
+        InliningThreshold::Always => return true,
+        InliningThreshold::Sometimes(threshold) => threshold,
+        InliningThreshold::Never => return false,
+    };
+
+    let mir = tcx.optimized_mir(def_id);
+    let mut checker = CostChecker {
+        tcx,
+        callee_body: mir,
+        calls: 0,
+        statements: 0,
+        landing_pads: 0,
+        resumes: 0,
+    };
+    checker.visit_body(mir);
+    checker.calls == 0
+        && checker.resumes == 0
+        && checker.landing_pads == 0
+        && checker.statements <= threshold
+}
+
+struct CostChecker<'b, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    callee_body: &'b Body<'tcx>,
+    calls: usize,
+    statements: usize,
+    landing_pads: usize,
+    resumes: usize,
+}
+
+impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
+    fn visit_statement(&mut self, statement: &Statement<'tcx>, _: Location) {
+        match statement.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            _ => self.statements += 1,
+        }
+    }
+
+    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, _: Location) {
+        self.statements += 1;
+        let tcx = self.tcx;
+        match &terminator.kind {
+            TerminatorKind::Drop { place, unwind, .. } => {
+                let ty = place.ty(self.callee_body, tcx).ty;
+                if !ty.is_trivially_pure_clone_copy() {
+                    self.calls += 1;
+                    if let UnwindAction::Cleanup(_) = unwind {
+                        self.landing_pads += 1;
+                    }
+                }
+            }
+            TerminatorKind::Call { func, unwind, .. } => {
+                if let Some((fn_def_id, _)) = func.const_fn_def()
+                    && find_attr!(tcx, fn_def_id, RustcIntrinsic)
+                {
+                    return;
+                }
+                self.calls += 1;
+                if let UnwindAction::Cleanup(_) = unwind {
+                    self.landing_pads += 1;
+                }
+            }
+            TerminatorKind::TailCall { .. } => {
+                self.calls += 1;
+            }
+            TerminatorKind::Assert { unwind, .. } => {
+                if let UnwindAction::Cleanup(_) = unwind {
+                    self.landing_pads += 1;
+                }
+            }
+            TerminatorKind::UnwindResume => self.resumes += 1,
+            TerminatorKind::InlineAsm { unwind, .. } => {
+                if let UnwindAction::Cleanup(_) = unwind {
+                    self.landing_pads += 1;
+                }
+            }
+            TerminatorKind::Return
+            | TerminatorKind::Goto { .. }
+            | TerminatorKind::SwitchInt { .. }
+            | TerminatorKind::Unreachable
+            | TerminatorKind::UnwindTerminate(_) => {}
+            TerminatorKind::FalseUnwind { .. }
+            | TerminatorKind::FalseEdge { .. }
+            | TerminatorKind::Yield { .. }
+            | TerminatorKind::CoroutineDrop => {}
         }
     }
 }
@@ -229,6 +385,7 @@ impl CodegenBackend for SpirvCodegenBackend {
         // into `target_machine_factory` (which is a noop), but it might make
         // sense to move some of the target feature parsing into here.
         providers.queries.global_backend_features = |_tcx, ()| vec![];
+        providers.queries.cross_crate_inlinable = cross_crate_inlinable;
 
         crate::abi::provide(providers);
         crate::attr::provide(&mut providers.queries);

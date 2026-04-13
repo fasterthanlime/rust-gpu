@@ -7,7 +7,7 @@ use crate::symbols::Symbols;
 use rspirv::spirv::{BuiltIn, ExecutionMode, ExecutionModel, StorageClass};
 use rustc_ast::{LitKind, MetaItemInner, MetaItemLit};
 use rustc_hir as hir;
-use rustc_hir::def_id::LocalModDefId;
+use rustc_hir::def_id::{LocalDefId, LocalModDefId};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{Attribute, CRATE_HIR_ID, HirId, MethodKind, Target};
 use rustc_middle::hir::nested_filter;
@@ -256,6 +256,14 @@ impl AggregatedSpirvAttributes {
             ),
         }
     }
+}
+
+pub(crate) fn has_spirv_entry(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    let sym = Symbols::get();
+    let attrs = tcx.hir_attrs(tcx.local_def_id_to_hir_id(def_id));
+    parse_attrs_for_checking(&sym, attrs).any(|result| {
+        matches!(result, Ok((_, SpirvAttribute::Entry(_))))
+    })
 }
 
 // FIXME(eddyb) make this reusable from somewhere in `rustc`.
